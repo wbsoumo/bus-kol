@@ -7,6 +7,7 @@ import 'package:geolocator/geolocator.dart';
 import '../services/api_service.dart';
 import '../services/bus_data_service.dart';
 import '../services/kolkata_geo.dart';
+import '../services/live_trip_tracker.dart';
 import '../services/notification_service.dart';
 import '../services/route_polyline_service.dart';
 import '../services/settings_service.dart';
@@ -56,6 +57,8 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
   bool _isInsideBus = false;
   int? _nearestStopIdx;
   double _currentSpeed = 0.0;
+  double? _smoothedSpeed;
+  String _insideBusSubtext = 'Show live stop, speed & arrival notification';
 
   Timer? _liveFetchTimer;
   Timer? _trackingTimer;
@@ -250,9 +253,9 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
     // Run first sync immediately
     await _syncLocationAndNotification();
 
-    // Start periodic background GPS tracker every 10 seconds
+    // Start periodic GPS tracker every 8 seconds (notification diffs prevent UI flicker)
     _trackingTimer?.cancel();
-    _trackingTimer = Timer.periodic(const Duration(seconds: 10), (_) => _syncLocationAndNotification());
+    _trackingTimer = Timer.periodic(const Duration(seconds: 8), (_) => _syncLocationAndNotification());
   }
 
   /// Live GPS polling, Nearest Stop Snapping, and Foreground Notification update
@@ -262,6 +265,8 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
     final activeStops = _isReversed ? _stops.reversed.toList() : _stops;
     if (activeStops.isEmpty) return;
 
+    // Fallback stop coordinates & accurate segment projection for upcoming stop + arrival
+    final stopCoords = KolkataGeo.resolveRouteCoordinates(activeStops);
     double lat = 22.5850;
     double lng = 88.3426;
     double speedKmh = 24.0;
@@ -276,7 +281,6 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
 
       // Check distance from user's current GPS position to full route path & stops
       final userPt = LatLng(pos.latitude, pos.longitude);
-      final stopCoords = KolkataGeo.resolveRouteCoordinates(activeStops);
       final prePoly = RoutePolylineService().getBusPolyline(
         (_routeData?['id'] as num?)?.toInt() ?? widget.routeId,
         reversed: _isReversed,
@@ -338,39 +342,41 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
       speedKmh = pos.speed * 3.6;
       if (speedKmh.isNaN || speedKmh < 0) speedKmh = 0.0;
     } catch (_) {
-      // Fallback if indoor/mock: resolve near boarding or current stop
+      // Fallback if GPS disabled/indoor
       final baseIdx = _nearestStopIdx ?? _fromIdx;
-      final pt = KolkataGeo.resolveCoordinate(
-        activeStops[baseIdx < activeStops.length ? baseIdx : 0]['stop_name'] ?? '',
-        baseIdx,
-        activeStops.length,
-      );
+      final pt = stopCoords.isNotEmpty
+          ? stopCoords[baseIdx < stopCoords.length ? baseIdx : 0]
+          : const LatLng(22.5850, 88.3426);
       lat = pt.latitude;
       lng = pt.longitude;
-      speedKmh = 22.0 + Random().nextInt(10);
+      speedKmh = 0.0;
     }
 
-    // Find nearest stop along route stops using Haversine distance
-    int closestIdx = 0;
-    double minDistance = double.infinity;
+    final snapshot = LiveTripTracker.evaluate(
+      userPos: LatLng(lat, lng),
+      stopCoords: stopCoords,
+      boardIdx: _fromIdx,
+      destIdx: _toIdx,
+      rawSpeedKmh: speedKmh,
+      previousSmoothedSpeed: _smoothedSpeed,
+    );
+    _smoothedSpeed = snapshot.smoothedSpeedKmh;
 
-    for (int i = 0; i < activeStops.length; i++) {
-      final stopCoord = KolkataGeo.resolveCoordinate(
-        activeStops[i]['stop_name'] ?? '',
-        i,
-        activeStops.length,
-      );
-      final dist = _haversineKm(lat, lng, stopCoord.latitude, stopCoord.longitude);
-      if (dist < minDistance) {
-        minDistance = dist;
-        closestIdx = i;
-      }
-    }
+    final closestIdx = snapshot.currentStopIdx;
+    final nextStopName = activeStops[snapshot.upcomingStopIdx]['stop_name']?.toString() ?? 'Destination';
+    final originName = activeStops.first['stop_name']?.toString() ?? widget.initialFrom;
+    final destStopName = activeStops[_toIdx < activeStops.length ? _toIdx : activeStops.length - 1]['stop_name']?.toString() ??
+        (activeStops.last['stop_name']?.toString() ?? widget.initialTo);
 
     if (mounted) {
+      final dTxt = NotificationService.formatDistance(snapshot.distanceToUpcomingKm);
+      final spdTxt = NotificationService.formatSpeedBadge(snapshot.smoothedSpeedKmh);
       setState(() {
         _nearestStopIdx = closestIdx;
-        _currentSpeed = speedKmh;
+        _currentSpeed = snapshot.smoothedSpeedKmh;
+        _insideBusSubtext = snapshot.isArrived
+            ? 'Arrived at $destStopName • $spdTxt'
+            : '$dTxt to $nextStopName • $spdTxt';
       });
 
       // Auto-scroll timeline to keep current bus stop in view
@@ -384,16 +390,6 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
       }
     }
 
-    // Identify next upcoming stop and compute remaining journey ETA
-    final nextIdx = (closestIdx + 1 < activeStops.length) ? closestIdx + 1 : closestIdx;
-    final nextStopName = activeStops[nextIdx]['stop_name'] ?? 'Destination';
-    final originName = activeStops.first['stop_name'] ?? widget.initialFrom;
-    final destName = activeStops.last['stop_name'] ?? widget.initialTo;
-
-    final stopsRemaining = (activeStops.length - 1) - closestIdx;
-    final etaMins = max(2, (stopsRemaining * 3.5).round());
-    final distToNextKm = (minDistance > 0.05 && minDistance < 50.0) ? minDistance : 1.2;
-
     // Send anonymous crowdsourced ping to backend
     try {
       await _api.sendBusPing(
@@ -401,27 +397,25 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
         routeNo: widget.routeNo,
         lat: lat,
         lng: lng,
-        speedKmh: speedKmh,
+        speedKmh: snapshot.smoothedSpeedKmh,
         sessionId: _sessionId,
       );
       _fetchLiveBuses();
     } catch (_) {}
 
-    final double tripProgress = activeStops.length > 1
-        ? (closestIdx / (activeStops.length - 1)).clamp(0.05, 0.95)
-        : 0.2;
-
-    // Dispatch / update Where Is My Train style Ongoing Notification
+    // Dispatch / silently update ongoing WIMT-style notification (diffed to avoid flicker)
     await _notifications.showLiveBusTrackingNotification(
       id: widget.routeId,
       routeNo: widget.routeNo,
       origin: originName,
-      destination: destName,
+      destination: destStopName,
       nextStop: nextStopName,
-      distanceToStopKm: distToNextKm,
-      speedKmh: speedKmh,
-      etaMinutes: etaMins,
-      progress: tripProgress,
+      distanceToStopKm: snapshot.distanceToUpcomingKm,
+      speedKmh: snapshot.smoothedSpeedKmh,
+      etaMinutes: snapshot.etaMinutes,
+      remainingJourneyKm: snapshot.remainingJourneyKm,
+      isArrived: snapshot.isArrived,
+      progress: snapshot.progress,
     );
   }
 
@@ -769,8 +763,8 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
                       const SizedBox(height: 2),
                       Text(
                         _isInsideBus
-                            ? 'Snapped: ${_nearestStopIdx != null && _nearestStopIdx! < activeStops.length ? activeStops[_nearestStopIdx!]['stop_name'] : "Locating..."} • Live Notification Active'
-                            : 'Snap live location & run background notification',
+                            ? _insideBusSubtext
+                            : 'Show live stop, speed & arrival notification',
                         style: TextStyle(
                           color: _isInsideBus ? Colors.white70 : Colors.grey.shade600,
                           fontSize: 11,

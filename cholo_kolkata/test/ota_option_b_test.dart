@@ -3,7 +3,9 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cholo_kolkata/services/kolkata_geo.dart';
+import 'package:cholo_kolkata/services/live_trip_tracker.dart';
 import 'package:cholo_kolkata/services/multi_transit_service.dart';
+import 'package:cholo_kolkata/services/notification_service.dart';
 import 'package:cholo_kolkata/services/route_polyline_service.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -125,5 +127,93 @@ void main() {
     svc.loadFromJsonString(rawAsset);
     expect(svc.totalPolylinesCount, greaterThan(4000));
     expect(svc.getBusPolyline(1)?.length ?? 0, greaterThan(2));
+  });
+
+  test('LiveTripTracker calculates actual km to upcoming stop, Arrived state, speed & zero-flicker notification key', () {
+    // 3-stop highway corridor: Krishnanagar -> Bethuadahari -> Debagram
+    final stops = [
+      const LatLng(23.4059, 88.4959), // 0: Krishnanagar
+      const LatLng(23.6100, 88.3900), // 1: Bethuadahari
+      const LatLng(23.68865, 88.30935), // 2: Debagram
+    ];
+
+    // User just passed Bethuadahari (~3.8 km north towards Debagram, ~8.2 km before Debagram)
+    final midUser = const LatLng(23.635, 88.363);
+    final snap = LiveTripTracker.evaluate(
+      userPos: midUser,
+      stopCoords: stops,
+      boardIdx: 0,
+      destIdx: 2,
+      rawSpeedKmh: 44.0,
+      previousSmoothedSpeed: 40.0,
+    );
+
+    expect(snap.isArrived, isFalse);
+    expect(snap.upcomingStopIdx, 2); // Upcoming stop MUST be Debagram, not Bethuadahari!
+    expect(snap.distanceToUpcomingKm, greaterThan(6.5));
+    expect(snap.distanceToUpcomingKm, lessThan(9.5));
+    expect(snap.smoothedSpeedKmh, closeTo(41.8, 0.2));
+    expect(snap.progress, greaterThan(0.5));
+
+    // User arrives within 120m of Debagram -> Arrived state
+    final arrivedSnap = LiveTripTracker.evaluate(
+      userPos: const LatLng(23.6892, 88.3098),
+      stopCoords: stops,
+      boardIdx: 0,
+      destIdx: 2,
+      rawSpeedKmh: 4.0,
+    );
+    expect(arrivedSnap.isArrived, isTrue);
+    expect(arrivedSnap.etaMinutes, 0);
+    expect(arrivedSnap.progress, 1.0);
+
+    // Notification diff key stays identical under 5m / 0.3km/h jitter (zero flicker!)
+    final fixedNow = DateTime(2026, 11, 29, 20, 40);
+    final p1 = NotificationService.buildNotificationPayload(
+      id: 1,
+      routeNo: 'BE-7',
+      origin: 'Esplanade',
+      destination: 'Debagram',
+      nextStop: 'Debagram',
+      distanceToStopKm: 0.412,
+      speedKmh: 36.1,
+      etaMinutes: 2,
+      remainingJourneyKm: 0.412,
+      progress: 0.902,
+      nowOverride: fixedNow,
+    );
+    final p2 = NotificationService.buildNotificationPayload(
+      id: 1,
+      routeNo: 'BE-7',
+      origin: 'Esplanade',
+      destination: 'Debagram',
+      nextStop: 'Debagram',
+      distanceToStopKm: 0.408,
+      speedKmh: 36.4,
+      etaMinutes: 2,
+      remainingJourneyKm: 0.408,
+      progress: 0.905,
+      nowOverride: fixedNow,
+    );
+    expect(p1['dedupeKey'], equals(p2['dedupeKey']));
+    expect(p1['titleText'], '400 m to Debagram');
+    expect(p1['etaStr'], contains('36 km/h'));
+
+    // Arrived notification payload
+    final pArr = NotificationService.buildNotificationPayload(
+      id: 1,
+      routeNo: 'BE-7',
+      origin: 'Esplanade',
+      destination: 'Debagram',
+      nextStop: 'Debagram',
+      distanceToStopKm: 0.08,
+      speedKmh: 0.0,
+      etaMinutes: 0,
+      isArrived: true,
+      progress: 1.0,
+      nowOverride: fixedNow,
+    );
+    expect(pArr['titleText'], 'Arrived at Debagram');
+    expect(pArr['arrivalTimeStr'], 'ARRIVED');
   });
 }
