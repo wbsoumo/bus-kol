@@ -1,8 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cholo_kolkata/services/kolkata_geo.dart';
 import 'package:cholo_kolkata/services/multi_transit_service.dart';
+import 'package:cholo_kolkata/services/route_polyline_service.dart';
+import 'package:latlong2/latlong.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -85,5 +88,42 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('ota_auto_routes_gz_v1'), isNotNull);
     expect(prefs.getString('ota_auto_version'), '2.5.1');
+  });
+
+  test('RoutePolylineService decodes Google polyline and computes highway segment distance', () async {
+    SharedPreferences.setMockInitialValues({});
+    // Standard Google polyline: _p~iF~ps|U_ulLnnqC_mqNvxq`@ => [(38.5,-120.2),(40.7,-120.95),(43.252,-126.453)]
+    final pts = RoutePolylineService.decodeEncodedPolyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@');
+    expect(pts.length, 3);
+    expect(pts[0].latitude, closeTo(38.5, 0.001));
+    expect(pts[0].longitude, closeTo(-120.2, 0.001));
+    expect(pts[2].latitude, closeTo(43.252, 0.001));
+
+    // Midpoint on highway between Bethuadahari (23.61, 88.39) & Debagram (23.68865, 88.30935)
+    // User sitting along the corridor (~23.65, 88.35) should be <1km from segment even when >5km from stops!
+    final highwayPath = [
+      const LatLng(23.61, 88.39),
+      const LatLng(23.68865, 88.30935),
+    ];
+    final midDist = RoutePolylineService.minDistanceToPathKm(
+      const LatLng(23.649, 88.350),
+      highwayPath,
+    );
+    expect(midDist, lessThan(1.0));
+
+    final svc = RoutePolylineService();
+    final ok = await svc.applyOtaPolylines(
+      version: '2.5.1',
+      polylinesJson: json.encode({'b:1': '_p~iF~ps|U_ulLnnqC_mqNvxq`@'}),
+    );
+    expect(ok, isTrue);
+    expect(svc.getBusPolyline(1)?.length, 3);
+    expect(svc.getBusPolyline(1, reversed: true)?.first.latitude, closeTo(43.252, 0.001));
+
+    // Verify full precomputed bundled route_polylines.json asset parses cleanly
+    final rawAsset = File('assets/route_polylines.json').readAsStringSync();
+    svc.loadFromJsonString(rawAsset);
+    expect(svc.totalPolylinesCount, greaterThan(4000));
+    expect(svc.getBusPolyline(1)?.length ?? 0, greaterThan(2));
   });
 }

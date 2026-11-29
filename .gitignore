@@ -36,4 +36,5 @@ kolkata_bus.db
 test_*.png
 .env.local
 scripts/.gmaps_geocode_cache.json
+scripts/.gmaps_routes_cache.json
 scripts/gmaps_fix_report.json

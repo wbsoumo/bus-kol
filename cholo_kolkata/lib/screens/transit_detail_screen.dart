@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart' as gmaps;
 import 'package:latlong2/latlong.dart';
 import '../services/kolkata_geo.dart';
 import '../services/multi_transit_service.dart';
+import '../services/route_polyline_service.dart';
 import '../services/settings_service.dart';
 
 class TransitDetailScreen extends StatefulWidget {
@@ -26,7 +27,7 @@ class _TransitDetailScreenState extends State<TransitDetailScreen> {
   bool _isMapView = false;
   int _fromIdx = 0;
   int _toIdx = 0;
-  final MapController _mapController = MapController();
+  gmaps.GoogleMapController? _gMapController;
 
   @override
   void initState() {
@@ -388,70 +389,101 @@ class _TransitDetailScreenState extends State<TransitDetailScreen> {
     if (pts.isEmpty) {
       return const Center(child: Text('No GPS coordinates available for this corridor.'));
     }
+
+    final polySvc = RoutePolylineService();
+    List<LatLng>? precomputed;
+    if (_route.mode == TransitMode.auto) {
+      precomputed = polySvc.getAutoPolyline(_route.routeId);
+    } else if (_route.mode == TransitMode.ferry) {
+      precomputed = polySvc.getFerryPolyline(_route.routeId);
+    } else if (_route.mode == TransitMode.train) {
+      precomputed = polySvc.getRailPolyline(_route.routeId);
+    }
+    final roadPts = (precomputed != null && precomputed.length >= 2) ? precomputed : pts;
+    final gRoadPts = roadPts.map((p) => gmaps.LatLng(p.latitude, p.longitude)).toList();
+
     final center = pts[pts.length ~/ 2];
-    return FlutterMap(
-      mapController: _mapController,
-      options: MapOptions(
-        initialCenter: center,
-        initialZoom: _route.mode == TransitMode.train ? 11.2 : 13.0,
-      ),
+    final gCenter = gmaps.LatLng(center.latitude, center.longitude);
+
+    final markers = <gmaps.Marker>{};
+    for (int i = 0; i < _route.stops.length && i < pts.length; i++) {
+      final st = _route.stops[i];
+      final pt = pts[i];
+      final isFrom = i == _fromIdx;
+      final isTo = i == _toIdx;
+      final hue = isFrom
+          ? gmaps.BitmapDescriptor.hueGreen
+          : isTo
+              ? gmaps.BitmapDescriptor.hueRed
+              : gmaps.BitmapDescriptor.hueAzure;
+      markers.add(
+        gmaps.Marker(
+          markerId: gmaps.MarkerId('tr_stop_$i'),
+          position: gmaps.LatLng(pt.latitude, pt.longitude),
+          icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(hue),
+          infoWindow: gmaps.InfoWindow(
+            title: st.name,
+            snippet: isFrom ? 'Boarding' : (isTo ? 'Destination' : '+${st.travelMins}m'),
+          ),
+        ),
+      );
+    }
+
+    return Stack(
       children: [
-        TileLayer(
-          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-          userAgentPackageName: 'com.cholokolkata.cholo_kolkata',
-        ),
-        PolylineLayer(
-          polylines: [
-            Polyline(
-              points: pts,
-              color: accent,
-              strokeWidth: 4.5,
+        gmaps.GoogleMap(
+          initialCameraPosition: gmaps.CameraPosition(
+            target: gCenter,
+            zoom: _route.mode == TransitMode.train ? 11.2 : 12.8,
+          ),
+          onMapCreated: (c) => _gMapController = c,
+          polylines: {
+            gmaps.Polyline(
+              polylineId: const gmaps.PolylineId('transit_route_casing'),
+              points: gRoadPts,
+              color: accent.withAlpha(80),
+              width: 8,
             ),
-          ],
+            gmaps.Polyline(
+              polylineId: const gmaps.PolylineId('transit_route'),
+              points: gRoadPts,
+              color: accent,
+              width: 5,
+            ),
+          },
+          markers: markers,
+          zoomControlsEnabled: false,
+          mapToolbarEnabled: true,
         ),
-        MarkerLayer(
-          markers: List.generate(_route.stops.length, (i) {
-            final st = _route.stops[i];
-            final pt = pts[i];
-            final isEnd = i == _fromIdx || i == _toIdx;
-            final dotColor = i == _fromIdx
-                ? const Color(0xFF2E7D32)
-                : i == _toIdx
-                    ? const Color(0xFFC62828)
-                    : accent;
-            return Marker(
-              point: pt,
-              width: isEnd ? 140 : 28,
-              height: isEnd ? 56 : 28,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (isEnd)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: dotColor,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Text(
-                        st.name,
-                        style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  Container(
-                    width: isEnd ? 14 : 10,
-                    height: isEnd ? 14 : 10,
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: dotColor, width: 3),
-                    ),
-                  ),
-                ],
+        Positioned(
+          right: 12,
+          bottom: 20,
+          child: Column(
+            children: [
+              FloatingActionButton.small(
+                heroTag: 'tr_zoom_in',
+                backgroundColor: Colors.white,
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.zoomIn()),
+                child: Icon(Icons.add, color: accent),
               ),
-            );
-          }),
+              const SizedBox(height: 6),
+              FloatingActionButton.small(
+                heroTag: 'tr_zoom_out',
+                backgroundColor: Colors.white,
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.zoomOut()),
+                child: Icon(Icons.remove, color: accent),
+              ),
+              const SizedBox(height: 6),
+              FloatingActionButton.small(
+                heroTag: 'tr_recenter',
+                backgroundColor: Colors.white,
+                onPressed: () => _gMapController?.animateCamera(
+                  gmaps.CameraUpdate.newLatLngZoom(gCenter, _route.mode == TransitMode.train ? 11.2 : 12.8),
+                ),
+                child: Icon(Icons.my_location, color: accent),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -475,7 +507,12 @@ class _TransitDetailScreenState extends State<TransitDetailScreen> {
                   setState(() => _isMapView = true);
                   Future.delayed(const Duration(milliseconds: 150), () {
                     if (mounted) {
-                      _mapController.move(coord, 14.5);
+                      _gMapController?.animateCamera(
+                        gmaps.CameraUpdate.newLatLngZoom(
+                          gmaps.LatLng(coord.latitude, coord.longitude),
+                          14.5,
+                        ),
+                      );
                     }
                   });
                 },

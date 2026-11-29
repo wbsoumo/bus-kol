@@ -13,6 +13,7 @@ import 'services/app_update_service.dart';
 import 'services/kolkata_geo.dart';
 import 'services/multi_transit_service.dart';
 import 'services/notification_service.dart';
+import 'services/route_polyline_service.dart';
 import 'services/search_analytics_service.dart';
 import 'services/settings_service.dart';
 import 'services/bus_data_service.dart';
@@ -22,6 +23,7 @@ void main() async {
   await NotificationService().init();
   await SettingsService().init();
   await KolkataGeo.init();
+  await RoutePolylineService().init();
   await BusDataService().init();
   await MultiTransitService().init();
   runApp(const CholoKolkataApp());

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart' as gmaps;
 import '../models/models.dart';
 import '../services/external_app_launcher.dart';
+import '../services/kolkata_geo.dart';
 import '../services/settings_service.dart';
 
 class MetroResultScreen extends StatefulWidget {
@@ -16,6 +18,8 @@ class _MetroResultScreenState extends State<MetroResultScreen> {
   bool _expandLeg1 = false;
   bool _expandLeg2 = false;
   bool _expandDirect = false;
+  bool _isMapView = false;
+  gmaps.GoogleMapController? _gMapController;
 
   Color _hexToColor(String? hex) {
     if (hex == null || hex.isEmpty) return const Color(0xFF00897B);
@@ -48,8 +52,20 @@ class _MetroResultScreenState extends State<MetroResultScreen> {
         backgroundColor: SettingsService().currentTheme.primary,
         elevation: 0,
         iconTheme: const IconThemeData(color: Colors.white),
+        actions: [
+          TextButton.icon(
+            onPressed: () => setState(() => _isMapView = !_isMapView),
+            icon: Icon(_isMapView ? Icons.view_list : Icons.map, color: Colors.white, size: 18),
+            label: Text(
+              _isMapView ? 'TIMELINE' : 'MAP VIEW',
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 11),
+            ),
+          ),
+        ],
       ),
-      body: SingleChildScrollView(
+      body: _isMapView
+          ? _buildMetroGoogleMapView(plan)
+          : SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -509,6 +525,138 @@ class _MetroResultScreenState extends State<MetroResultScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildMetroGoogleMapView(MetroPlan plan) {
+    final isInterchange = plan.type == 'INTERCHANGE';
+    final leg1Raw = (isInterchange && plan.leg1Stations.isNotEmpty)
+        ? plan.leg1Stations
+        : plan.stations;
+    final leg2Raw = (isInterchange && plan.leg2Stations.isNotEmpty)
+        ? plan.leg2Stations
+        : <MetroStation>[];
+
+    final leg1Pts = KolkataGeo.resolveRouteCoordinates(
+      leg1Raw.map((s) => {'stop_name': s.stationName}).toList(),
+    ).map((p) => gmaps.LatLng(p.latitude, p.longitude)).toList();
+
+    final leg2Pts = leg2Raw.isNotEmpty
+        ? KolkataGeo.resolveRouteCoordinates(
+            leg2Raw.map((s) => {'stop_name': s.stationName}).toList(),
+          ).map((p) => gmaps.LatLng(p.latitude, p.longitude)).toList()
+        : <gmaps.LatLng>[];
+
+    final allPts = [...leg1Pts, ...leg2Pts];
+    if (allPts.isEmpty) {
+      return const Center(child: Text('No station coordinates available.'));
+    }
+
+    final c1 = _hexToColor(isInterchange ? (plan.leg1LineColor ?? '#1976D2') : (plan.lineColor ?? '#00897B'));
+    final c2 = _hexToColor(plan.leg2LineColor ?? '#2E7D32');
+    final center = allPts[allPts.length ~/ 2];
+
+    final polylines = <gmaps.Polyline>{
+      if (leg1Pts.length >= 2)
+        gmaps.Polyline(
+          polylineId: const gmaps.PolylineId('metro_leg1'),
+          points: leg1Pts,
+          color: c1,
+          width: 6,
+        ),
+      if (leg2Pts.length >= 2)
+        gmaps.Polyline(
+          polylineId: const gmaps.PolylineId('metro_leg2'),
+          points: leg2Pts,
+          color: c2,
+          width: 6,
+        ),
+    };
+
+    final markers = <gmaps.Marker>{};
+    for (int i = 0; i < leg1Pts.length; i++) {
+      final isFirst = i == 0;
+      final isXfer = isInterchange && i == leg1Pts.length - 1;
+      markers.add(
+        gmaps.Marker(
+          markerId: gmaps.MarkerId('m1_$i'),
+          position: leg1Pts[i],
+          icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(
+            isFirst
+                ? gmaps.BitmapDescriptor.hueGreen
+                : isXfer
+                    ? gmaps.BitmapDescriptor.hueOrange
+                    : (!isInterchange && i == leg1Pts.length - 1)
+                        ? gmaps.BitmapDescriptor.hueRed
+                        : gmaps.BitmapDescriptor.hueAzure,
+          ),
+          infoWindow: gmaps.InfoWindow(
+            title: leg1Raw[i].stationName,
+            snippet: isFirst ? 'Board here' : (isXfer ? 'Switch Metro Line here' : 'Metro Station'),
+          ),
+        ),
+      );
+    }
+    for (int i = 0; i < leg2Pts.length; i++) {
+      final isLast = i == leg2Pts.length - 1;
+      markers.add(
+        gmaps.Marker(
+          markerId: gmaps.MarkerId('m2_$i'),
+          position: leg2Pts[i],
+          icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(
+            isLast
+                ? gmaps.BitmapDescriptor.hueRed
+                : i == 0
+                    ? gmaps.BitmapDescriptor.hueOrange
+                    : gmaps.BitmapDescriptor.hueAzure,
+          ),
+          infoWindow: gmaps.InfoWindow(
+            title: leg2Raw[i].stationName,
+            snippet: isLast ? 'Alight here' : 'Leg 2 Station',
+          ),
+        ),
+      );
+    }
+
+    return Stack(
+      children: [
+        gmaps.GoogleMap(
+          initialCameraPosition: gmaps.CameraPosition(target: center, zoom: 12.2),
+          onMapCreated: (c) => _gMapController = c,
+          polylines: polylines,
+          markers: markers,
+          zoomControlsEnabled: false,
+          mapToolbarEnabled: true,
+        ),
+        Positioned(
+          right: 12,
+          bottom: 20,
+          child: Column(
+            children: [
+              FloatingActionButton.small(
+                heroTag: 'metro_zoom_in',
+                backgroundColor: Colors.white,
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.zoomIn()),
+                child: Icon(Icons.add, color: c1),
+              ),
+              const SizedBox(height: 6),
+              FloatingActionButton.small(
+                heroTag: 'metro_zoom_out',
+                backgroundColor: Colors.white,
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.zoomOut()),
+                child: Icon(Icons.remove, color: c1),
+              ),
+              const SizedBox(height: 6),
+              FloatingActionButton.small(
+                heroTag: 'metro_recenter',
+                backgroundColor: Colors.white,
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.newLatLngZoom(center, 12.2)),
+                child: Icon(Icons.my_location, color: c1),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 

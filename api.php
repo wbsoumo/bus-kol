@@ -808,15 +808,24 @@ if ($route === 'ota/bundle') {
     // Fetch Auto routes & Stop GPS coordinates for Option B OTA sync
     $auto_routes = cholo_fetch_auto_routes_payload($db);
     $stop_coords = cholo_fetch_stop_coords_payload($db);
+    $polylines_file = __DIR__ . '/ota_data/route_polylines.json';
+    $route_polylines = file_exists($polylines_file)
+        ? (json_decode(file_get_contents($polylines_file), true) ?: null)
+        : null;
 
-    echo json_encode(secure_encrypt([
+    $bundle_payload = [
         'success' => true,
         'version' => $v,
         'routes' => $routes_map,
         'stops' => $stops_list,
         'auto_routes' => $auto_routes,
         'stop_coords' => $stop_coords,
-    ]));
+    ];
+    if (is_array($route_polylines) && !empty($route_polylines)) {
+        $bundle_payload['route_polylines'] = $route_polylines;
+    }
+
+    echo json_encode(secure_encrypt($bundle_payload));
     exit;
 }
 

@@ -8,6 +8,7 @@ import 'metro_service.dart';
 import 'kolkata_geo.dart';
 import 'kolkata_stops.dart';
 import 'multi_transit_service.dart';
+import 'route_polyline_service.dart';
 
 class ApiService {
   static final ApiService _instance = ApiService._internal();
@@ -377,6 +378,15 @@ class ApiService {
           stopsJson: stopsJson,
         );
         if (busApplied) anyApplied = true;
+      }
+
+      // Apply precomputed road polylines OTA if bundled
+      if (bundle['route_polylines'] is Map && (bundle['route_polylines'] as Map).isNotEmpty) {
+        final polyApplied = await RoutePolylineService().applyOtaPolylines(
+          version: bundleVer,
+          polylinesJson: json.encode(bundle['route_polylines']),
+        );
+        if (polyApplied) anyApplied = true;
       }
 
       if (anyApplied) {

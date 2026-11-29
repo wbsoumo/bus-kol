@@ -1,7 +1,12 @@
 {
-  "version": "2.4.0",
-  "has_updates": false,
-  "changelog": "Kolkata transit directory initialized with 2,172 routes.",
-  "last_updated": "2026-11-25 18:30:00 IST"
+  "version": "2.4.3",
+  "has_updates": true,
+  "changelog": "Added Google Maps + 4,201 precomputed road & transit polylines (Bus, Auto, Ferry, Rail).",
+  "last_updated": "2026-11-29 20:23:00 IST",
+  "counts": {
+    "bus_routes": 2377,
+    "stops": 2391,
+    "auto_routes": 1403,
+    "stop_coords": 1979
+  }
 }
-

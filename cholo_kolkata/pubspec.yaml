@@ -38,7 +38,7 @@ dependencies:
   shared_preferences: ^2.5.6
   intl: ^0.20.3
   cryptography: ^2.9.0
-  flutter_map: ^8.3.2
+  google_maps_flutter: ^2.10.0
   latlong2: ^0.10.1
   geolocator: ^14.1.2
   flutter_local_notifications: 18.0.1
@@ -67,6 +67,7 @@ flutter:
     - assets/kolkata_ferry_routes.json
     - assets/kolkata_rail_routes.json
     - assets/kolkata_stop_coords.json
+    - assets/route_polylines.json
     - assets/icons/google_maps.png
     - assets/icons/uber.png
     - assets/icons/rapido.png

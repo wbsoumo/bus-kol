@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart' as gmaps;
 import 'package:latlong2/latlong.dart' hide Path;
 import 'package:geolocator/geolocator.dart';
 import '../services/api_service.dart';
 import '../services/bus_data_service.dart';
 import '../services/kolkata_geo.dart';
 import '../services/notification_service.dart';
+import '../services/route_polyline_service.dart';
 import '../services/settings_service.dart';
 import '../widgets/bus_photo_viewer.dart';
 
@@ -38,7 +39,7 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
   final ApiService _api = ApiService();
   final NotificationService _notifications = NotificationService();
   final ScrollController _scrollController = ScrollController();
-  final MapController _mapController = MapController();
+  gmaps.GoogleMapController? _gMapController;
   AppThemeOption get theme => SettingsService().currentTheme;
 
   bool _isLoading = true;
@@ -273,22 +274,34 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
         ),
       );
 
-      // Check distance from user's current GPS position to the route stops
-      double realDistance = double.infinity;
-      for (int i = 0; i < activeStops.length; i++) {
-        final stopCoord = KolkataGeo.resolveCoordinate(
-          activeStops[i]['stop_name'] ?? '',
-          i,
-          activeStops.length,
-        );
-        final d = _haversineKm(pos.latitude, pos.longitude, stopCoord.latitude, stopCoord.longitude);
-        if (d < realDistance) {
-          realDistance = d;
-        }
-      }
+      // Check distance from user's current GPS position to full route path & stops
+      final userPt = LatLng(pos.latitude, pos.longitude);
+      final stopCoords = KolkataGeo.resolveRouteCoordinates(activeStops);
+      final prePoly = RoutePolylineService().getBusPolyline(
+        (_routeData?['id'] as num?)?.toInt() ?? widget.routeId,
+        reversed: _isReversed,
+      );
+      final pathPts = (prePoly != null && prePoly.length >= 2) ? prePoly : stopCoords;
+      final realDistance = RoutePolylineService.minDistanceToPathKm(userPt, pathPts);
 
-      // If user's location is far away from the bus route (> 1.5 km), auto turn off & alert
-      if (realDistance > 1.5) {
+      // Compute average inter-stop gap to allow wider GPS tolerance on express highways
+      double avgStopGapKm = 1.0;
+      if (stopCoords.length >= 2) {
+        double totalGap = 0.0;
+        for (int i = 0; i < stopCoords.length - 1; i++) {
+          totalGap += _haversineKm(
+            stopCoords[i].latitude,
+            stopCoords[i].longitude,
+            stopCoords[i + 1].latitude,
+            stopCoords[i + 1].longitude,
+          );
+        }
+        avgStopGapKm = totalGap / (stopCoords.length - 1);
+      }
+      final maxAllowedKm = avgStopGapKm > 5.0 ? 4.5 : 2.0;
+
+      // If user's location is far away from the bus corridor, auto turn off & alert
+      if (realDistance > maxAllowedKm) {
         _trackingTimer?.cancel();
         await _notifications.cancelNotification(widget.routeId);
         if (mounted) {
@@ -1024,195 +1037,120 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
     );
   }
 
-  /// OpenStreetMap Interactive Route Map View
+  /// Google Maps Interactive Route Map View
   Widget _buildInteractiveMapView(List<dynamic> activeStops) {
     if (activeStops.isEmpty) {
       return const Center(child: Text('No stop coordinates available'));
     }
 
-    final points = KolkataGeo.resolveRouteCoordinates(activeStops);
-    final startPt = points.isNotEmpty ? points[_fromIdx < points.length ? _fromIdx : 0] : const LatLng(22.5850, 88.3426);
-    final endPt = points.isNotEmpty ? points[_toIdx < points.length ? _toIdx : points.length - 1] : const LatLng(22.5804, 88.4378);
-    final midLat = (startPt.latitude + endPt.latitude) / 2;
-    final midLng = (startPt.longitude + endPt.longitude) / 2;
-    final center = LatLng(midLat, midLng);
+    final stopPoints = KolkataGeo.resolveRouteCoordinates(activeStops);
+    final prePoly = RoutePolylineService().getBusPolyline(
+      (_routeData?['id'] as num?)?.toInt() ?? widget.routeId,
+      reversed: _isReversed,
+    );
+    final roadPoints = (prePoly != null && prePoly.length >= 2) ? prePoly : stopPoints;
+
+    final startPt = stopPoints.isNotEmpty ? stopPoints[_fromIdx < stopPoints.length ? _fromIdx : 0] : const LatLng(22.5850, 88.3426);
+    final endPt = stopPoints.isNotEmpty ? stopPoints[_toIdx < stopPoints.length ? _toIdx : stopPoints.length - 1] : const LatLng(22.5804, 88.4378);
+    final center = gmaps.LatLng((startPt.latitude + endPt.latitude) / 2, (startPt.longitude + endPt.longitude) / 2);
+
+    final gRoadPts = roadPoints.map((p) => gmaps.LatLng(p.latitude, p.longitude)).toList();
+
+    final polylines = <gmaps.Polyline>{
+      gmaps.Polyline(
+        polylineId: const gmaps.PolylineId('bus_casing'),
+        points: gRoadPts,
+        width: 8,
+        color: theme.secondary.withAlpha(140),
+      ),
+      gmaps.Polyline(
+        polylineId: const gmaps.PolylineId('bus_route'),
+        points: gRoadPts,
+        width: 5,
+        color: theme.primary,
+      ),
+    };
+
+    final markers = <gmaps.Marker>{};
+    for (int i = 0; i < stopPoints.length; i++) {
+      if (i == _fromIdx || i == _toIdx) continue;
+      if (i % 3 != 0 && i != 0 && i != stopPoints.length - 1) continue;
+      final name = activeStops[i]['stop_name']?.toString() ?? 'Stop #${i + 1}';
+      markers.add(
+        gmaps.Marker(
+          markerId: gmaps.MarkerId('stop_$i'),
+          position: gmaps.LatLng(stopPoints[i].latitude, stopPoints[i].longitude),
+          icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(gmaps.BitmapDescriptor.hueAzure),
+          infoWindow: gmaps.InfoWindow(title: name, snippet: 'Stop #${i + 1}'),
+        ),
+      );
+    }
+
+    markers.add(
+      gmaps.Marker(
+        markerId: const gmaps.MarkerId('boarding'),
+        position: gmaps.LatLng(startPt.latitude, startPt.longitude),
+        icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(gmaps.BitmapDescriptor.hueGreen),
+        infoWindow: gmaps.InfoWindow(
+          title: activeStops.isNotEmpty ? activeStops[_fromIdx]['stop_name'] : 'Boarding',
+          snippet: 'Boarding Stop',
+        ),
+      ),
+    );
+
+    markers.add(
+      gmaps.Marker(
+        markerId: const gmaps.MarkerId('destination'),
+        position: gmaps.LatLng(endPt.latitude, endPt.longitude),
+        icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(gmaps.BitmapDescriptor.hueRed),
+        infoWindow: gmaps.InfoWindow(
+          title: activeStops.isNotEmpty ? activeStops[_toIdx]['stop_name'] : 'Destination',
+          snippet: 'Destination Stop',
+        ),
+      ),
+    );
+
+    if (_isInsideBus && _nearestStopIdx != null && _nearestStopIdx! < stopPoints.length) {
+      final mePt = stopPoints[_nearestStopIdx!];
+      markers.add(
+        gmaps.Marker(
+          markerId: const gmaps.MarkerId('inside_bus_me'),
+          position: gmaps.LatLng(mePt.latitude, mePt.longitude),
+          icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(gmaps.BitmapDescriptor.hueOrange),
+          infoWindow: gmaps.InfoWindow(
+            title: 'YOU ARE HERE • ${_currentSpeed.toStringAsFixed(0)} km/h',
+            snippet: activeStops[_nearestStopIdx!]['stop_name']?.toString() ?? '',
+          ),
+        ),
+      );
+    }
+
+    for (int bIdx = 0; bIdx < _liveBuses.length; bIdx++) {
+      final bus = _liveBuses[bIdx];
+      markers.add(
+        gmaps.Marker(
+          markerId: gmaps.MarkerId('live_bus_$bIdx'),
+          position: gmaps.LatLng((bus['lat'] as num).toDouble(), (bus['lng'] as num).toDouble()),
+          icon: gmaps.BitmapDescriptor.defaultMarkerWithHue(gmaps.BitmapDescriptor.hueViolet),
+          infoWindow: gmaps.InfoWindow(
+            title: 'Bus ${bus['route_no']} • ${bus['speed_kmh']} km/h',
+            snippet: 'Live commuter report',
+          ),
+        ),
+      );
+    }
 
     return Stack(
       children: [
-        FlutterMap(
-          mapController: _mapController,
-          options: MapOptions(
-            initialCenter: center,
-            initialZoom: 12.5,
-            minZoom: 10.0,
-            maxZoom: 18.0,
-          ),
-          children: [
-            TileLayer(
-              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-              userAgentPackageName: 'com.cholokolkata.cholo_kolkata',
-            ),
-            PolylineLayer(
-              polylines: [
-                Polyline(
-                  points: points,
-                  strokeWidth: 7.0,
-                  color: theme.secondary.withAlpha(120),
-                ),
-                Polyline(
-                  points: points,
-                  strokeWidth: 4.5,
-                  color: theme.primary,
-                ),
-              ],
-            ),
-            MarkerLayer(
-              markers: [
-                // Stop waypoints
-                for (int i = 0; i < points.length; i++)
-                  if (i != _fromIdx && i != _toIdx && (i % 3 == 0 || i == 0 || i == points.length - 1))
-                    Marker(
-                      point: points[i],
-                      width: 14,
-                      height: 14,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: theme.primary, width: 2),
-                        ),
-                      ),
-                    ),
-
-                // Boarding Pin
-                Marker(
-                  point: startPt,
-                  width: 140,
-                  height: 52,
-                  alignment: Alignment.topCenter,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF2E7D32),
-                          borderRadius: BorderRadius.circular(4),
-                          boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
-                        ),
-                        child: Text(
-                          activeStops.isNotEmpty ? activeStops[_fromIdx]['stop_name'] : 'Boarding',
-                          style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.bold),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      const Icon(Icons.location_on, color: Color(0xFF2E7D32), size: 24),
-                    ],
-                  ),
-                ),
-
-                // Destination Pin
-                Marker(
-                  point: endPt,
-                  width: 140,
-                  height: 52,
-                  alignment: Alignment.topCenter,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFD32F2F),
-                          borderRadius: BorderRadius.circular(4),
-                          boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
-                        ),
-                        child: Text(
-                          activeStops.isNotEmpty ? activeStops[_toIdx]['stop_name'] : 'Destination',
-                          style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.bold),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      const Icon(Icons.location_on, color: Color(0xFFD32F2F), size: 24),
-                    ],
-                  ),
-                ),
-
-                // User's Active Bus Marker when "Inside the Bus" is ON
-                if (_isInsideBus && _nearestStopIdx != null && _nearestStopIdx! < points.length)
-                  Marker(
-                    point: points[_nearestStopIdx!],
-                    width: 160,
-                    height: 60,
-                    alignment: Alignment.topCenter,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF004D40),
-                            borderRadius: BorderRadius.circular(12),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black45, blurRadius: 6, offset: Offset(0, 2)),
-                            ],
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(Icons.directions_bus, size: 12, color: Colors.white),
-                              const SizedBox(width: 4),
-                              Text(
-                                'YOU ARE HERE • ${_currentSpeed.toStringAsFixed(0)} km/h',
-                                style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w900),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const Icon(Icons.navigation, size: 26, color: Color(0xFF004D40)),
-                      ],
-                    ),
-                  ),
-
-                // Other Commuter Live Buses
-                for (final bus in _liveBuses)
-                  Marker(
-                    point: LatLng(
-                      (bus['lat'] as num).toDouble(),
-                      (bus['lng'] as num).toDouble(),
-                    ),
-                    width: 140,
-                    height: 56,
-                    alignment: Alignment.topCenter,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: theme.primary,
-                            borderRadius: BorderRadius.circular(12),
-                            boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4, offset: Offset(0, 2))],
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(Icons.directions_bus, size: 11, color: Colors.white),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${bus['route_no']} • ${bus['speed_kmh']} km/h',
-                                style: const TextStyle(color: Colors.white, fontSize: 8, fontWeight: FontWeight.bold),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Icon(Icons.navigation, size: 22, color: theme.primary),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ],
+        gmaps.GoogleMap(
+          initialCameraPosition: gmaps.CameraPosition(target: center, zoom: 12.2),
+          onMapCreated: (controller) => _gMapController = controller,
+          polylines: polylines,
+          markers: markers,
+          myLocationEnabled: _isInsideBus,
+          myLocationButtonEnabled: false,
+          zoomControlsEnabled: false,
+          mapToolbarEnabled: true,
         ),
 
         // Zoom Controls
@@ -1224,29 +1162,23 @@ class _LiveTrackScreenState extends State<LiveTrackScreen> {
               FloatingActionButton.small(
                 heroTag: 'map_zoom_in',
                 backgroundColor: Colors.white,
-                onPressed: () {
-                  final z = _mapController.camera.zoom + 1;
-                  _mapController.move(_mapController.camera.center, z);
-                },
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.zoomIn()),
                 child: Icon(Icons.add, color: theme.primary),
               ),
               const SizedBox(height: 6),
               FloatingActionButton.small(
                 heroTag: 'map_zoom_out',
                 backgroundColor: Colors.white,
-                onPressed: () {
-                  final z = _mapController.camera.zoom - 1;
-                  _mapController.move(_mapController.camera.center, z);
-                },
+                onPressed: () => _gMapController?.animateCamera(gmaps.CameraUpdate.zoomOut()),
                 child: Icon(Icons.remove, color: theme.primary),
               ),
               const SizedBox(height: 6),
               FloatingActionButton.small(
                 heroTag: 'map_recenter',
                 backgroundColor: Colors.white,
-                onPressed: () {
-                  _mapController.move(center, 12.5);
-                },
+                onPressed: () => _gMapController?.animateCamera(
+                  gmaps.CameraUpdate.newLatLngZoom(center, 12.2),
+                ),
                 child: Icon(Icons.my_location, color: theme.primary),
               ),
             ],
