@@ -37,4 +37,6 @@ test_*.png
 .env.local
 scripts/.gmaps_geocode_cache.json
 scripts/.gmaps_routes_cache.json
+scripts/.gmaps_places_busstop_cache.json
 scripts/gmaps_fix_report.json
+scripts/places_refine_report.json
