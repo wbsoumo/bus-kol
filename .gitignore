@@ -34,3 +34,6 @@ kolkata_bus.db
 
 *.apk
 test_*.png
+.env.local
+scripts/.gmaps_geocode_cache.json
+scripts/gmaps_fix_report.json
